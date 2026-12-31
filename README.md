@@ -1,10 +1,7 @@
 # Bild AI
 
-Noncommercial browser-based image and sketch studio.
+Noncommercial photo studio. Select a subject to generate an image in the browser.
 
-- [Photo studio](https://jeremyleungfotos-commits.github.io/bild-ai/photo.html)
-- [Sketch studio](https://jeremyleungfotos-commits.github.io/bild-ai/)
-
-Jeremy's photo and sketch models run in the browser.
+- [Open the photo studio](https://neo-py404.github.io/bild-ai/photo.html)
 
 Photo credits and third-party license links are available in the photo studio and in [licenses](./licenses/).
