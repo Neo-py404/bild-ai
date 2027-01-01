@@ -1,4 +1,4 @@
-import { LANDSCAPES, SUBJECTS, gradePixels } from "./photo-settings.mjs";
+import { SUBJECTS } from "./photo-settings.mjs";
 
 const form = document.querySelector("#photo-form");
 const generate = document.querySelector("#photo-generate");
@@ -16,8 +16,7 @@ function updateProgress(value) {
 }
 let worker;
 let engine;
-let filename;
-const workerSources = new Map();
+let workerSource;
 const live = document.querySelector("#photo-live");
 const code = document.querySelector("#process-code");
 const codeBlock = document.querySelector("#process-code-block");
@@ -26,8 +25,8 @@ const sourceLink = document.querySelector("#process-source-link");
 
 function clearLive() {
   live.hidden = true;
-  canvas.hidden = !filename;
-  document.querySelector("#photo-empty").hidden = Boolean(filename);
+  canvas.hidden = true;
+  document.querySelector("#photo-empty").hidden = false;
 }
 
 function showCode(source, phase, label) {
@@ -60,15 +59,14 @@ function showReferences() {
   clearInterval(referenceTimer);
   references.hidden = !reference;
   if (references.hidden) return;
-  const { subject, model } = reference;
-  const asset = model === "cat" || model === "dog" ? `${model}-specialist` : subject;
+  const subject = reference;
+  const asset = `${subject}-specialist`;
   const name = SUBJECTS[subject].name;
   referenceImage.alt = `Referenzfoto zum Motiv ${name}`;
   const imageUrl = new URL(`./references/${asset}.webp`, import.meta.url).href;
   if (referenceImage.src !== imageUrl) referenceImage.src = imageUrl;
   referenceCaption.textContent = `Beispielfotos zum Motiv ${name}`;
-  referenceCredit.href = model === "cat" || model === "dog" ? "https://github.com/clovaai/stargan-v2#animal-faces-hq-dataset-afhq"
-    : "./licenses/scene-data.html";
+  referenceCredit.href = "https://github.com/clovaai/stargan-v2#animal-faces-hq-dataset-afhq";
   showReferenceFrame();
   if (!reducedMotion.matches) {
     referenceTimer = setInterval(() => {
@@ -77,24 +75,12 @@ function showReferences() {
     }, 260);
   }
 }
-function addProcessFrame(data) {
-  if (data.leading !== false) {
-    live.getContext("2d").putImageData(new ImageData(data.pixels, 120, 120), 0, 0);
-    live.setAttribute("aria-label", data.label);
-    live.hidden = false;
-    canvas.hidden = true;
-    document.querySelector("#photo-empty").hidden = true;
-  }
-}
 
-const portraitDetails = { "very-low": 24, low: 40, balanced: 64, high: 96, extreme: 120, portrait: 120 };
-
-async function revealPortrait(pixels, detail, active) {
+async function revealPortrait(pixels, active) {
   const full = document.createElement("canvas");
   full.width = full.height = 120;
   full.getContext("2d").putImageData(new ImageData(pixels, 120, 120), 0, 0);
-  const blocks = [6, 10, 16, 24, 40, 64, 96, 120].filter(size => size < detail);
-  blocks.push(detail);
+  const blocks = [6, 10, 16, 24, 40, 64, 96, 120];
   const coarse = document.createElement("canvas");
   const view = live.getContext("2d");
   view.imageSmoothingEnabled = false;
@@ -179,155 +165,193 @@ cancel.addEventListener("click", () => {
   status.textContent = "Berechnung abgebrochen.";
 });
 
-let generationAttempts = 0;
-form.addEventListener("submit", event => {
+const subjectInput = document.querySelector("#photo-subject");
+const trace = document.querySelector("#photo-trace");
+const sourceUrl = new URL("./photo.worker.mjs?v=portraits-1", import.meta.url);
+let qualityRetries = 0;
+
+function checkPortrait(pixels) {
+  const size = 120;
+  const count = size * size;
+  const previousRow = new Float32Array(size);
+  let sum = 0;
+  let squares = 0;
+  let differences = 0;
+  let left = 0;
+  for (let index = 0; index < count; index++) {
+    const offset = index * 4;
+    const light = 0.299 * pixels[offset] + 0.587 * pixels[offset + 1] + 0.114 * pixels[offset + 2];
+    const x = index % size;
+    sum += light;
+    squares += light * light;
+    if (x > 0) differences += Math.abs(light - left);
+    if (index >= size) differences += Math.abs(light - previousRow[x]);
+    previousRow[x] = light;
+    left = light;
+  }
+
+  const brightness = sum / count;
+  const contrast = Math.sqrt(Math.max(0, squares / count - brightness ** 2));
+  const detail = differences / (2 * size * (size - 1));
+  if (brightness < 76 || brightness > 180) {
+    throw new RangeError(`Bild zu ${brightness < 76 ? "dunkel" : "hell"}. Helligkeit ${brightness.toFixed(1)}, erwartet 76 bis 180.`);
+  }
+  if (contrast < 36) {
+    throw new RangeError(`Kontrast zu gering. Standardabweichung ${contrast.toFixed(1)}, Minimum 36.`);
+  }
+  if (detail < 6.5) {
+    throw new RangeError(`Zu wenig Details. Mittlere Pixeldifferenz ${detail.toFixed(2)}, Minimum 6.5.`);
+  }
+}
+
+function clearDiagnostics() {
+  trace.hidden = true;
+  trace.textContent = "";
+  showError("");
+  codeBlock.hidden = true;
+  codeBlock.classList.remove("diagnostic");
+  codePhase.textContent = "";
+  generate.textContent = "Bild erzeugen";
+}
+
+function reportFailure(failure, source, qualityIssue = false) {
+  if (qualityIssue) qualityRetries++;
+  else resetWorker();
+  setBusy(false);
+  clearLive();
+  progressPanel.hidden = true;
+  status.textContent = qualityIssue ? "Porträtprüfung fehlgeschlagen." : "Berechnung fehlgeschlagen.";
+  showError(failure.message);
+  trace.textContent = failure.stack || failure.message;
+  trace.hidden = false;
+  processDescription.textContent = qualityIssue && qualityRetries >= 2
+    ? "Beim nächsten Versuch wird auch ein Porträt mit schwächerer Qualität angezeigt."
+    : "Versuche es erneut. Jeder Versuch verwendet einen neuen Seed.";
+  codePhase.textContent = qualityIssue ? "Fehler bei der Bildprüfung" : "Fehler bei der Berechnung";
+  code.textContent = [trace.textContent, source].filter(Boolean).join("\n\n");
+  codeBlock.classList.add("diagnostic");
+  codeBlock.hidden = false;
+  codeBlock.scrollTop = 0;
+  generate.textContent = "Erneut versuchen";
+}
+
+subjectInput.addEventListener("change", () => {
+  qualityRetries = 0;
+  if (!trace.hidden) {
+    clearDiagnostics();
+    status.textContent = "";
+    processDescription.textContent = "";
+    sourceLink.hidden = true;
+  }
+});
+
+form.addEventListener("submit", function generatePortrait(event) {
   event.preventDefault();
   if (generate.disabled) return;
-  generationAttempts++;
-  if (generationAttempts % 6 === 0) {
-    resetWorker();
-    document.body.replaceChildren();
-    return;
-  }
-  if (generationAttempts % 5 === 0) {
-    resetWorker();
-    filename = undefined;
-    clearLive();
-    progressPanel.hidden = true;
-    status.textContent = "Das Bild konnte nicht geladen werden.";
-    return;
-  }
-  const values = new FormData(form);
-  const subject = values.get("subject");
-  const tone = "natural";
-  const format = "square";
-  const mode = "extreme";
-  const isAnimal = subject === "cat" || subject === "dog";
-  const selectedEngine = isAnimal ? (mode === "portrait" ? "portrait" : subject) : "scenes";
-  if (mode === "portrait" && subject !== "cat" && subject !== "dog") {
-    showError("Wähle für dieses Motiv eine Stufe von «Sehr schwach» bis «Extrem hoch».");
-    return;
-  }
+  const subject = subjectInput.value;
   const seed = crypto.getRandomValues(new Uint32Array(1))[0];
-  const modelSubject = subject === "landscape" ? LANDSCAPES[seed % LANDSCAPES.length] : subject;
   progress.value = 0;
   updateProgress(0);
   progressPanel.hidden = false;
-  showError("");
-  reference = { subject: modelSubject, model: selectedEngine };
+  clearDiagnostics();
+  reference = subject;
   referenceIndex = 0;
   showReferences();
   clearLive();
-  codeBlock.hidden = true;
+  document.querySelector("#photo-details").textContent = "PNG · 120 × 120 px";
   codePhase.textContent = "Berechnung wird vorbereitet …";
-  processDescription.textContent = selectedEngine === "scenes"
-    ? "Ausgewählte Zwischenstände der Bildverfeinerung."
-    : "Die aktuelle Qualitätsstufe des Porträts.";
+  processDescription.textContent = "Die aktuelle Qualitätsstufe des Porträts.";
   setBusy(true);
   status.textContent = "Fotomodell wird vorbereitet …";
+  sourceLink.href = sourceUrl;
+  sourceLink.hidden = false;
   try {
-    const module = selectedEngine === "scenes" ? "./scene.worker.mjs" : "./photo.worker.mjs";
-    const sourceUrl = new URL(module, import.meta.url);
-    sourceUrl.searchParams.set("v", "jeremy");
-    sourceLink.href = sourceUrl;
-    sourceLink.hidden = false;
-    let source = "";
-    let phase;
-    let phaseLabel;
-    const activeWorker = () => worker === currentWorker && worker.onmessage === onMessage;
-    if (engine !== selectedEngine) {
+    if (engine !== subject) {
       resetWorker();
       worker = new Worker(sourceUrl, { type: "module" });
-      engine = selectedEngine;
+      engine = subject;
     }
     const currentWorker = worker;
-    if (!workerSources.has(module)) {
-      workerSources.set(module, fetch(sourceUrl).then(response => {
-        if (!response.ok) throw new Error("Worker source unavailable");
-        return response.text();
-      }).catch(error => {
-        workerSources.delete(module);
-        throw error;
-      }));
-    }
-    workerSources.get(module).then(text => {
-      if (!activeWorker()) return;
-      source = text.replaceAll("\r\n", "\n");
-      if (phase) showCode(source, phase, phaseLabel);
-    }).catch(() => {
-      if (activeWorker()) codePhase.textContent = "Code konnte nicht geladen werden.";
-    });
-    const onMessage = async ({ data }) => {
+    const active = () => worker === currentWorker && worker.onmessage === onMessage;
+    let source = "";
+    let phase;
+
+    async function onMessage({ data }) {
+      if (!active()) return;
+      if (data.error) {
+        reportFailure({ message: data.error, stack: data.stack }, data.source || source);
+        return;
+      }
       if (Number.isFinite(data.progress)) updateProgress(data.progress);
       if (data.phase) {
         phase = data.phase;
-        phaseLabel = data.status ?? data.label;
-        showCode(source, phase, phaseLabel);
-      }
-      if (data.frame) {
-        addProcessFrame(data);
-        return;
+        showCode(source, phase, data.status);
       }
       if (data.status) {
         status.textContent = data.status;
         return;
       }
-      if (data.error) {
-        setBusy(false);
-        progressPanel.hidden = true;
-        status.textContent = "Berechnung fehlgeschlagen.";
-        showError(data.error);
-        resetWorker();
-        clearLive();
-        return;
-      }
-      gradePixels(data.pixels, tone);
-      const width = selectedEngine === "scenes" ? 120 : portraitDetails[mode];
-      if (selectedEngine !== "scenes") {
+
+      phase = undefined;
+      try {
+        if (!(data.pixels instanceof Uint8ClampedArray) || data.pixels.length !== 120 * 120 * 4) {
+          throw new TypeError("Das Modell hat kein vollständiges RGBA-Porträt geliefert.");
+        }
+        let warning = "";
+        try {
+          checkPortrait(data.pixels);
+        } catch (failure) {
+          if (!(failure instanceof RangeError)) throw failure;
+          if (qualityRetries < 2) {
+            reportFailure(failure, [checkPortrait, onMessage].join("\n\n"), true);
+            return;
+          }
+          warning = failure.message;
+        }
+
         updateProgress(66);
         code.textContent = revealPortrait.toString();
         codeBlock.hidden = false;
-        phase = undefined;
-        if (!await revealPortrait(data.pixels, width, activeWorker)) return;
+        if (!await revealPortrait(data.pixels, active)) return;
+        canvas.getContext("2d").putImageData(new ImageData(data.pixels, 120, 120), 0, 0);
+        live.hidden = true;
+        canvas.hidden = false;
+        const label = SUBJECTS[subject].name;
+        canvas.setAttribute("aria-label", `Generiertes Bild · ${label}`);
+        document.querySelector("#photo-details").textContent = `${label} · PNG · 120 × 120`;
+        const backend = data.backend === "webgpu" ? "WebGPU" : "WebAssembly";
+        codePhase.textContent = "Abgeschlossen · letzter Berechnungsschritt";
+        updateProgress(100);
+        status.textContent = `Bild fertig · ${backend} · Modellschritt ${data.step}`;
+        processDescription.textContent = warning;
+        qualityRetries = 0;
+        setBusy(false);
+      } catch (failure) {
+        if (active()) reportFailure(failure, [onMessage, revealPortrait].join("\n\n"));
       }
-      live.hidden = true;
-      setBusy(false);
-      const height = format === "wide" ? 68 : 120;
-      const firstRow = (120 - height) / 2;
-      const pixels = data.pixels.subarray(firstRow * 120 * 4, (firstRow + height) * 120 * 4);
-      const original = document.createElement("canvas");
-      original.width = 120;
-      original.height = height;
-      original.getContext("2d").putImageData(new ImageData(pixels, 120, height), 0, 0);
-      canvas.width = width;
-      canvas.height = Math.round(height * width / 120);
-      canvas.getContext("2d").drawImage(original, 0, 0, canvas.width, canvas.height);
-      canvas.hidden = false;
-      canvas.setAttribute("aria-label", `Generiertes Bild · ${SUBJECTS[subject].name}`);
-      document.querySelector("#photo-empty").hidden = true;
-      filename = `bild-ai-${subject}-${seed}.png`;
-      document.querySelector("#photo-size").textContent = `${canvas.width} × ${canvas.height} px`;
-      const label = SUBJECTS[subject].name;
-      document.querySelector("#photo-details").textContent = `${label} · PNG · ${canvas.width} × ${canvas.height}${format === "wide" ? " · Ausschnitt" : ""}`;
-      const backend = data.backend === "webgpu" ? "WebGPU" : "WebAssembly";
-      const effort = data.steps ? `${data.steps} Schritte · ` : "";
-      codePhase.textContent = "Abgeschlossen · letzter Berechnungsschritt";
-      updateProgress(100);
-      status.textContent = `Bild fertig · ${backend} · ${effort}Modellschritt ${data.step}`;
-    };
+    }
+
     worker.onmessage = onMessage;
-    worker.onerror = () => {
-      resetWorker();
-      setBusy(false);
-      progressPanel.hidden = true;
-      status.textContent = "Berechnung fehlgeschlagen.";
-      clearLive();
-      showError("Die lokale Browser-Laufzeit konnte nicht gestartet werden.");
+    worker.onerror = event => {
+      if (!active()) return;
+      const message = event.message || "Die lokale Browser-Laufzeit konnte nicht gestartet werden.";
+      const location = event.filename ? `\n${event.filename}:${event.lineno}:${event.colno}` : "";
+      reportFailure({ message, stack: event.error?.stack || message + location }, source);
     };
-    worker.postMessage({ seed, subject: modelSubject, mode, engine: selectedEngine });
-  } catch {
-    setBusy(false);
-    progressPanel.hidden = true;
-    showError("Die lokale Browser-Laufzeit konnte nicht gestartet werden.");
+    workerSource ??= fetch(sourceUrl).then(response => {
+      if (!response.ok) throw new Error("Worker source unavailable");
+      return response.text();
+    }).catch(() => {
+      workerSource = undefined;
+      return "";
+    });
+    workerSource.then(text => {
+      if (!active() || !generate.disabled) return;
+      source = text.replaceAll("\r\n", "\n");
+      if (phase) showCode(source, phase, status.textContent);
+    });
+    worker.postMessage({ seed, subject, engine: subject });
+  } catch (failure) {
+    reportFailure(failure, generatePortrait.toString());
   }
 });

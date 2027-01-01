@@ -8,7 +8,7 @@ async function prepare(engine) {
   const assets = new URL(`./model/${modelName}/`, import.meta.url);
   const expected = { cat: "cat,black-white", dog: "dog", sphynx: "sphynx", photo: "cat,dog", "cat-colors": "black,white,orange" };
   const response = await fetch(new URL("manifest.json", assets), { cache: "no-cache" });
-  if (!response.ok) throw new Error("Das Fotomodell fehlt. Exportiere zuerst einen trainierten Checkpoint gemäss README.");
+  if (!response.ok) throw new Error(`HTTP ${response.status} beim Laden von ${modelName}/manifest.json`);
   const manifest = await response.json();
   if (manifest.version !== 1 || manifest.resolution !== 120 || manifest.latent !== 96 ||
       manifest.classes?.join(",") !== expected[modelName] ||
@@ -16,7 +16,7 @@ async function prepare(engine) {
     throw new Error("Das Modellmanifest passt nicht zum Fotostudio.");
   }
   const modelResponse = await fetch(new URL(manifest.model, assets));
-  if (!modelResponse.ok) throw new Error("Die Fotomodell-Datei fehlt.");
+  if (!modelResponse.ok) throw new Error(`HTTP ${modelResponse.status} beim Laden von ${manifest.model}`);
   const model = await readModel(modelResponse, manifest.bytes, bytes => {
     self.postMessage({ progress: 5 + 40 * bytes / manifest.bytes, status: `Modell wird geladen · ${Math.floor(bytes * 100 / manifest.bytes)} %` });
   });
@@ -79,13 +79,19 @@ self.onmessage = async ({ data: { seed, subject, engine, coat } }) => {
     const pixels = new Uint8ClampedArray(count * 4);
     for (let index = 0; index < count; index++) {
       for (let channel = 0; channel < 3; channel++) {
-        pixels[4 * index + channel] = Math.round((rgb[channel * count + index] + 1) * 127.5);
+        const value = rgb[channel * count + index];
+        if (!Number.isFinite(value)) throw new RangeError(`Ungültiger Modellwert bei Pixel ${index}, Kanal ${channel}.`);
+        pixels[4 * index + channel] = Math.round((value + 1) * 127.5);
       }
       pixels[4 * index + 3] = 255;
     }
     self.postMessage({ pixels, backend: prepared.backend, step: prepared.step }, [pixels.buffer]);
   } catch (error) {
     prepared = undefined;
-    self.postMessage({ error: error.message });
+    self.postMessage({
+      error: error?.message || String(error),
+      stack: error?.stack,
+      source: [prepare, readModel, run, self.onmessage].join("\n\n"),
+    });
   }
 };
